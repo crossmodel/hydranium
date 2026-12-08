@@ -101,6 +101,72 @@ describe('RealpathDocumentUriPolicy', () => {
       expect(policy.loadUri(DANGLING)).toBeUndefined();
    });
 
+   describe('kept answers', () => {
+      // A builder stand-in whose `update` runs the listeners `onUpdate` registered,
+      // as a file change or an edit does on the real one.
+      const makeBuilder = (): { onUpdate: (listener: () => void) => void; update: () => void } => {
+         const listeners: Array<() => void> = [];
+         return { onUpdate: listener => listeners.push(listener), update: () => listeners.forEach(listener => listener()) };
+      };
+      const makeCountingPolicy = (
+         resolveLinks: (uri: URI) => URI,
+         builder?: ReturnType<typeof makeBuilder>
+      ): { policy: RealpathDocumentUriPolicy; asked: () => number } => {
+         let asked = 0;
+         const policy = new RealpathDocumentUriPolicy(
+            makeNoopSharedServices({
+               workspace: {
+                  FileSystemProvider: {
+                     realpath,
+                     resolveLinks: (uri: URI): URI => {
+                        asked++;
+                        return resolveLinks(uri);
+                     }
+                  },
+                  ...(builder ? { DocumentBuilder: builder } : {})
+               }
+            })
+         );
+         return { policy, asked: () => asked };
+      };
+
+      it('resolves a URI once until the builder updates, then once again', () => {
+         const builder = makeBuilder();
+         const { policy, asked } = makeCountingPolicy(uri => realpath(uri) ?? uri, builder);
+         for (let i = 0; i < 3; i++) {
+            expect(policy.canonicalUri(LINK)).toBe(UriUtils.normalize(REAL));
+         }
+         expect(asked()).toBe(1);
+         builder.update();
+         expect(policy.canonicalUri(LINK)).toBe(UriUtils.normalize(REAL));
+         expect(asked()).toBe(2);
+      });
+
+      it('keys a re-pointed link by its new target once the builder updates', () => {
+         const OTHER = URI.parse('file:///other/x.fake');
+         let target = REAL;
+         const builder = makeBuilder();
+         const { policy } = makeCountingPolicy(uri => (uri.toString() === LINK ? target : uri), builder);
+         expect(policy.canonicalUri(LINK)).toBe(UriUtils.normalize(REAL));
+         target = OTHER;
+         builder.update();
+         expect(policy.canonicalUri(LINK)).toBe(UriUtils.normalize(OTHER));
+      });
+
+      it('keeps nothing without a builder, since nothing would clear it', () => {
+         const { policy, asked } = makeCountingPolicy(uri => realpath(uri) ?? uri);
+         for (let i = 0; i < 3; i++) {
+            policy.canonicalUri(LINK);
+         }
+         expect(asked()).toBe(3);
+      });
+
+      it('keys the string and URI forms of one path alike', () => {
+         const { policy } = makeCountingPolicy(uri => realpath(uri) ?? uri, makeBuilder());
+         expect(policy.canonicalUri(URI.parse(LINK))).toBe(policy.canonicalUri(LINK));
+      });
+   });
+
    it('loadUri returns the resolved real-path URI', () => {
       expect(makePolicy(realpath).loadUri(LINK)?.toString()).toBe(REAL.toString());
    });

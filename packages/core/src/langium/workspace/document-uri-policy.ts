@@ -8,7 +8,7 @@
  ********************************************************************************/
 
 import { type CanonicalUri, asCanonicalUri } from '@hydranium/protocol';
-import { type URI, UriUtils } from '@hydranium/langium';
+import { type DocumentBuilder, type URI, UriUtils } from '@hydranium/langium';
 import { type ServerSharedServicesMinimal } from '../shared-services.js';
 
 /**
@@ -169,13 +169,63 @@ export class DefaultDocumentUriPolicy implements DocumentUriPolicy {
  */
 export class RealpathDocumentUriPolicy extends DefaultDocumentUriPolicy {
    protected readonly fs: RealpathCapableFileSystem;
+   /**
+    * Canonical keys already resolved, by the URI as it was asked for. A build
+    * asks for the same URIs many times over: every language lookup of a
+    * document no editor has open misses the text store's direct hit and lands
+    * here, and each answer walks the path on disk. Cleared by every builder
+    * update, which a file change and an edit both start, so a re-pointed link
+    * is resolved again before anything is rebuilt against it.
+    */
+   protected readonly resolved = new Map<string, CanonicalUri>();
+   /** Whether {@link resolved} is cleared on builder updates, see {@link canKeepResolved}. */
+   protected clearedOnUpdate = false;
 
-   constructor(services: ServerSharedServicesMinimal) {
+   constructor(protected readonly services: ServerSharedServicesMinimal) {
       super();
       this.fs = services.workspace.FileSystemProvider;
    }
 
    override canonicalUri(uri: URI | string): CanonicalUri {
+      const key = typeof uri === 'string' ? uri : uri.toString();
+      const known = this.resolved.get(key);
+      if (known !== undefined) {
+         return known;
+      }
+      const canonical = this.resolve(uri);
+      if (this.canKeepResolved()) {
+         this.resolved.set(key, canonical);
+      }
+      return canonical;
+   }
+
+   /**
+    * Subscribes {@link resolved} to the builder's updates the first time an
+    * answer could be kept, and says whether it can be: without a builder
+    * nothing would ever clear it, so nothing is kept. Read on first use rather
+    * than in the constructor, since the builder may itself depend on this
+    * policy; a read while the builder is still being constructed throws, and
+    * that answer is not kept either.
+    */
+   protected canKeepResolved(): boolean {
+      if (!this.clearedOnUpdate) {
+         let builder: DocumentBuilder | undefined;
+         try {
+            builder = this.services.workspace.DocumentBuilder as DocumentBuilder | undefined;
+         } catch {
+            return false;
+         }
+         if (builder === undefined) {
+            return false;
+         }
+         builder.onUpdate(() => this.resolved.clear());
+         this.clearedOnUpdate = true;
+      }
+      return true;
+   }
+
+   /** {@link canonicalUri} without the kept answers. */
+   protected resolve(uri: URI | string): CanonicalUri {
       const parsed = UriUtils.toUri(uri);
       // An absent path keys by the links it follows, so a file reached through
       // a link keys the same before it exists and once it does; a provider
